@@ -16,12 +16,16 @@ from rag_pipeline.evaluation.retrieval_eval import (
     supporting_fact_hit,
 )
 from rag_pipeline.ingestion.indexer import load_chunks_from_jsonl
+from rag_pipeline.retrieval.hybrid import reciprocal_rank_fusion
 from rag_pipeline.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-DEFAULT_BENCHMARK_CSV = Path(
-    "bechmark/bechmark-agentic-references/Dataset categories - queries.csv"
+_BENCHMARK_REL = Path("bechmark-agentic-references/Dataset categories - queries.csv")
+DEFAULT_BENCHMARK_CSV = (
+    Path("benchmark") / _BENCHMARK_REL
+    if (Path("benchmark") / _BENCHMARK_REL).exists()
+    else Path("bechmark") / _BENCHMARK_REL
 )
 
 
@@ -202,3 +206,79 @@ class EvaluationRunner:
             "samples": samples[:10],
         }
         return report
+
+    def run_rrf_sweep(
+        self,
+        retriever: Any,
+        weight_pairs: list[tuple[float, float]] | None = None,
+        top_n_values: list[int] | None = None,
+        domain_filter: str | None = None,
+        sample_size: int | None = 20,
+        fetch_k: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Sweep RRF (dense_weight, sparse_weight) and reranker top_n without re-querying."""
+        pairs = weight_pairs or [(1.0, 0.0), (0.8, 0.2), (0.65, 0.35), (0.5, 0.5), (0.0, 1.0)]
+        top_ns = top_n_values or [3, 5]
+        queries = load_benchmark_queries(
+            self.benchmark_csv,
+            domain_filter=domain_filter,
+            limit=sample_size,
+        )
+
+        # Fetch dense and sparse candidates once per query
+        cached = []
+        for item in queries:
+            from rag_pipeline.retrieval.query_transform import detect_domain
+
+            active_domain = detect_domain(item.query)
+            dense_res = retriever.dense_retriever.retrieve(
+                item.query, top_k=fetch_k, domain=active_domain
+            )
+            sparse_res = retriever.sparse_retriever.retrieve(
+                item.query, top_k=fetch_k, domain=active_domain
+            )
+            cached.append((item, dense_res, sparse_res))
+
+        sweep_results: list[dict[str, Any]] = []
+        for dw, sw in pairs:
+            for top_n in top_ns:
+                records: list[dict[str, float]] = []
+                for item, dense_res, sparse_res in cached:
+                    fused = reciprocal_rank_fusion(
+                        [dense_res, sparse_res],
+                        k=retriever.rrf_k,
+                        top_k=fetch_k,
+                        weights=[dw, sw],
+                    )
+                    final = (
+                        retriever.reranker.rerank(item.query, fused, top_n=top_n)
+                        if retriever.rerank_enabled and retriever.reranker is not None
+                        else fused[:top_n]
+                    )
+                    doc_ids = [c.chunk.doc_id for c in final]
+                    texts = [c.chunk.content for c in final]
+                    records.append(
+                        {
+                            f"doc_recall@{top_n}": round(
+                                recall_at_k(doc_ids, item.relevant_doc_ids, top_n), 4
+                            ),
+                            "mrr": round(
+                                mean_reciprocal_rank(doc_ids, item.relevant_doc_ids), 4
+                            ),
+                            f"ndcg@{top_n}": round(
+                                ndcg_at_k(doc_ids, item.relevant_doc_ids, top_n), 4
+                            ),
+                            "fact_hit_rate": round(
+                                supporting_fact_hit(texts, item.supporting_texts), 4
+                            ),
+                        }
+                    )
+                sweep_results.append(
+                    {
+                        "dense_weight": dw,
+                        "sparse_weight": sw,
+                        "top_n": top_n,
+                        "metrics": _avg_metric_dicts(records),
+                    }
+                )
+        return sweep_results

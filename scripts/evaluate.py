@@ -53,6 +53,11 @@ def main() -> None:
         help="Enable LLM-as-a-judge scoring (requires --eval-generation).",
     )
     parser.add_argument(
+        "--sweep",
+        action="store_true",
+        help="Sweep RRF weights and reranker top_n using cached dense/sparse results.",
+    )
+    parser.add_argument(
         "--output",
         default="data/eval_reports/eval_report.json",
         help="Path to save JSON evaluation report.",
@@ -86,6 +91,12 @@ def main() -> None:
         k=k,
         use_llm_judge=args.judge,
     )
+    if args.sweep and retriever is not None:
+        report["rrf_sweep"] = runner.run_rrf_sweep(
+            retriever=retriever,
+            domain_filter=args.domain,
+            sample_size=args.sample or 20,
+        )
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
