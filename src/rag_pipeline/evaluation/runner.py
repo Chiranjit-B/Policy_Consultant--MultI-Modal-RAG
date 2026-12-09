@@ -1,14 +1,204 @@
-"""End-to-end benchmark runner against the RAG-Multi-Corpus Q&A set."""
+"""End-to-end evaluation harness for chunk quality, retrieval, and generated outputs."""
 
+import csv
+import json
+import statistics
+from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+from rag_pipeline.evaluation.chunk_eval import evaluate_chunks
+from rag_pipeline.evaluation.generation_eval import evaluate_answer
+from rag_pipeline.evaluation.retrieval_eval import (
+    mean_reciprocal_rank,
+    ndcg_at_k,
+    recall_at_k,
+    supporting_fact_hit,
+)
+from rag_pipeline.ingestion.indexer import load_chunks_from_jsonl
+from rag_pipeline.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+DEFAULT_BENCHMARK_CSV = Path(
+    "bechmark/bechmark-agentic-references/Dataset categories - queries.csv"
+)
+
+
+@dataclass
+class BenchmarkQuery:
+    enterprise: str
+    query_type: str
+    query: str
+    relevant_doc_ids: set[str]
+    supporting_texts: list[str]
+
+
+def load_benchmark_queries(
+    csv_path: str | Path = DEFAULT_BENCHMARK_CSV,
+    domain_filter: str | None = None,
+    limit: int | None = None,
+    stratified: bool = True,
+) -> list[BenchmarkQuery]:
+    """Load benchmark queries and supporting facts from the CSV ground truth."""
+    path = Path(csv_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Benchmark CSV not found: {path}")
+
+    queries: list[BenchmarkQuery] = []
+    with path.open("r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            enterprise = (row.get("Enterprise Name") or "").strip()
+            if domain_filter and enterprise != domain_filter:
+                continue
+
+            raw_facts = row.get("Supporting Facts") or "[]"
+            facts = json.loads(raw_facts)
+            doc_ids = {Path(item["filename"]).stem for item in facts if item.get("filename")}
+            texts = [str(item["text"]) for item in facts if item.get("text")]
+
+            queries.append(
+                BenchmarkQuery(
+                    enterprise=enterprise,
+                    query_type=(row.get("Query Type") or "").strip(),
+                    query=(row.get("Query") or "").strip(),
+                    relevant_doc_ids=doc_ids,
+                    supporting_texts=texts,
+                )
+            )
+
+    if not limit or limit >= len(queries):
+        return queries
+
+    if not stratified or domain_filter is not None:
+        return queries[:limit]
+
+    # Round-robin across enterprises so --sample N covers all domains evenly
+    by_enterprise: dict[str, list[BenchmarkQuery]] = defaultdict(list)
+    for q in queries:
+        by_enterprise[q.enterprise].append(q)
+
+    selected: list[BenchmarkQuery] = []
+    idx = 0
+    while len(selected) < limit:
+        added_in_round = False
+        for ent in sorted(by_enterprise):
+            bucket = by_enterprise[ent]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                added_in_round = True
+                if len(selected) >= limit:
+                    break
+        if not added_in_round:
+            break
+        idx += 1
+    return selected
+
+
+def _avg_metric_dicts(records: list[dict[str, float]]) -> dict[str, float]:
+    if not records:
+        return {}
+    keys = records[0].keys()
+    return {
+        k: round(statistics.mean(r[k] for r in records if k in r), 4)
+        for k in keys
+    }
 
 
 class EvaluationRunner:
-    """Runs parsing, retrieval, and generation benchmarks across query categories."""
+    """Runs chunk quality, retrieval, and generation benchmarks."""
 
-    def __init__(self, benchmark_dir: str | Path = "bechmark") -> None:
-        self.benchmark_dir = Path(benchmark_dir)
+    def __init__(
+        self,
+        chunks_dir: str | Path = "data/chunks",
+        benchmark_csv: str | Path = DEFAULT_BENCHMARK_CSV,
+    ) -> None:
+        self.chunks_dir = Path(chunks_dir)
+        self.benchmark_csv = Path(benchmark_csv)
 
-    def run(self) -> dict[str, float]:
-        """Execute benchmark suite and return aggregated metrics."""
-        raise NotImplementedError("Implement benchmark loading and evaluation loop here.")
+    def run_chunk_eval(self, domain_filter: str | None = None) -> dict[str, Any]:
+        """Evaluate stored chunks without making any external API calls."""
+        chunks = load_chunks_from_jsonl(self.chunks_dir, domain_filter=domain_filter)
+        return evaluate_chunks(chunks)
+
+    def run(
+        self,
+        retriever: Any | None = None,
+        generator: Any | None = None,
+        domain_filter: str | None = None,
+        sample_size: int | None = None,
+        k: int = 5,
+        use_llm_judge: bool = False,
+    ) -> dict[str, Any]:
+        """Run chunk evaluation and, if a retriever is provided, retrieval/output eval."""
+        report: dict[str, Any] = {
+            "chunk_quality": self.run_chunk_eval(domain_filter=domain_filter)
+        }
+        if retriever is None:
+            return report
+
+        queries = load_benchmark_queries(
+            self.benchmark_csv,
+            domain_filter=domain_filter,
+            limit=sample_size,
+        )
+        logger.info("Evaluating %d benchmark queries (k=%d)", len(queries), k)
+
+        overall_records: list[dict[str, float]] = []
+        by_type: dict[str, list[dict[str, float]]] = defaultdict(list)
+        by_domain: dict[str, list[dict[str, float]]] = defaultdict(list)
+        samples: list[dict[str, Any]] = []
+
+        for item in queries:
+            contexts = retriever.retrieve(item.query)
+            retrieved_doc_ids = [ctx.chunk.doc_id for ctx in contexts]
+            retrieved_texts = [ctx.chunk.content for ctx in contexts[:k]]
+
+            record: dict[str, float] = {
+                f"doc_recall@{k}": round(
+                    recall_at_k(retrieved_doc_ids, item.relevant_doc_ids, k), 4
+                ),
+                "mrr": round(
+                    mean_reciprocal_rank(retrieved_doc_ids, item.relevant_doc_ids), 4
+                ),
+                f"ndcg@{k}": round(
+                    ndcg_at_k(retrieved_doc_ids, item.relevant_doc_ids, k), 4
+                ),
+                "fact_hit_rate": round(
+                    supporting_fact_hit(retrieved_texts, item.supporting_texts), 4
+                ),
+            }
+
+            sample_entry: dict[str, Any] = {
+                "enterprise": item.enterprise,
+                "query_type": item.query_type,
+                "query": item.query,
+                "retrieved_docs": retrieved_doc_ids[:k],
+                "expected_docs": sorted(item.relevant_doc_ids),
+            }
+
+            if generator is not None:
+                generated = generator.generate(item.query, contexts)
+                gen_metrics = evaluate_answer(
+                    generated,
+                    item.supporting_texts,
+                    use_llm_judge=use_llm_judge,
+                )
+                record.update(gen_metrics)
+                sample_entry["answer"] = generated.answer
+
+            sample_entry["metrics"] = record
+            samples.append(sample_entry)
+            overall_records.append(record)
+            by_type[item.query_type].append(record)
+            by_domain[item.enterprise].append(record)
+
+        report["rag_eval"] = {
+            "num_queries": len(queries),
+            "overall": _avg_metric_dicts(overall_records),
+            "by_query_type": {t: _avg_metric_dicts(recs) for t, recs in sorted(by_type.items())},
+            "by_domain": {d: _avg_metric_dicts(recs) for d, recs in sorted(by_domain.items())},
+            "samples": samples[:10],
+        }
+        return report

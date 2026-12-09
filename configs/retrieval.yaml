@@ -1,6 +1,6 @@
 retrieval:
   mode: hybrid
-  top_k: 10
+  top_k: 20
   dense_weight: 0.65
   sparse_weight: 0.35
   rrf_k: 60
