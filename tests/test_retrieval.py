@@ -3,7 +3,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from rag_pipeline.retrieval.hybrid import HybridRetriever, reciprocal_rank_fusion
-from rag_pipeline.retrieval.query_transform import detect_domain
+from rag_pipeline.retrieval.query_transform import SemanticDomainRouter, detect_domain
 from rag_pipeline.retrieval.reranker import Reranker
 from rag_pipeline.retrieval.sparse import SparseRetriever
 from rag_pipeline.utils.schemas import Chunk, RetrievedContext
@@ -80,8 +80,24 @@ def test_sparse_retriever_bm25_and_domain_filter(tmp_path: Path) -> None:
 def test_detect_domain_conservative_routing() -> None:
     assert detect_domain("What is ZX Bank's daily wire limit?") == "ZX Bank"
     assert detect_domain("How does CloudWay-24 handle backups?") == "CloudWay-24"
+    assert detect_domain("How do I redeem SkyPoints?") == "CloudWay-24"
+    assert detect_domain("Does Velvere One support fast charging?") == "Velvera Technologies"
     assert detect_domain("What is the MFA policy?") is None
     assert detect_domain("Compare ZX Bank and Aventro Motors policies") is None
+
+
+def test_semantic_domain_router() -> None:
+    def fake_embed(text: str) -> list[float]:
+        t = text.lower()
+        if "banking" in t or "wire" in t or "zx bank" in t:
+            return [1.0, 0.0]
+        if "cloud" in t or "saas" in t:
+            return [0.0, 1.0]
+        return [0.5, 0.5]
+
+    router = SemanticDomainRouter(embed_fn=fake_embed, threshold=0.8, margin=0.2)
+    assert router.route("What is the wire transfer limit?") == "ZX Bank"
+    assert router.route("Tell me something general") is None
 
 
 @patch("rag_pipeline.retrieval.reranker.Ranker")

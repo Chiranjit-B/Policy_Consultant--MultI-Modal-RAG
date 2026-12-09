@@ -120,3 +120,46 @@ def test_load_benchmark_queries_stratified_across_domains(tmp_path: Path) -> Non
     domains = [q.enterprise for q in sampled]
     assert domains.count("ZX Bank") == 2
     assert domains.count("Aventro Motors") == 2
+
+
+def test_run_rrf_sweep_caches_and_returns_configs(tmp_path: Path) -> None:
+    chunks_dir = tmp_path / "chunks"
+    chunks_dir.mkdir()
+    chunk = Chunk(
+        chunk_id="awards::md::chunk_0",
+        doc_id="awards",
+        content="[Domain: ZX Bank | Document: awards] Won Digital Bank award.",
+        chunk_index=0,
+        metadata={"domain": "ZX Bank"},
+    )
+    (chunks_dir / "ZX Bank.jsonl").write_text(chunk.model_dump_json() + "\n", encoding="utf-8")
+
+    csv_path = tmp_path / "queries.csv"
+    facts = json.dumps([{"filename": "awards.md", "text": "Won Digital Bank award."}]).replace('"', '""')
+    csv_path.write_text(
+        "Enterprise Name,Query Type,Query,Supporting Facts\n"
+        f'ZX Bank,Descriptive,What award did ZX Bank win?,"{facts}"\n',
+        encoding="utf-8",
+    )
+
+    mock_retriever = MagicMock()
+    mock_retriever.rrf_k = 60
+    mock_retriever.rerank_enabled = False
+    mock_retriever.reranker = None
+    mock_retriever.dense_retriever.retrieve.return_value = [
+        RetrievedContext(chunk=chunk, score=0.9)
+    ]
+    mock_retriever.sparse_retriever.retrieve.return_value = [
+        RetrievedContext(chunk=chunk, score=5.0)
+    ]
+
+    runner = EvaluationRunner(chunks_dir=chunks_dir, benchmark_csv=csv_path)
+    sweep = runner.run_rrf_sweep(
+        mock_retriever,
+        weight_pairs=[(0.65, 0.35), (0.5, 0.5)],
+        top_n_values=[3],
+        sample_size=1,
+    )
+    assert len(sweep) == 2
+    assert mock_retriever.dense_retriever.retrieve.call_count == 1
+    assert sweep[0]["metrics"]["doc_recall@3"] == 1.0
