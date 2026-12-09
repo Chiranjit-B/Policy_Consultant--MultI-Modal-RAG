@@ -1,7 +1,13 @@
 embedding:
   provider: openai
   model: text-embedding-3-small
+  dimensions: 1536
   batch_size: 64
+
+vector_store:
+  provider: qdrant
+  collection_name: rag_multi_corpus
+  distance: cosine
 
 llm:
   provider: openai

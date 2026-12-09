@@ -1,10 +1,12 @@
 retrieval:
   mode: hybrid
   top_k: 10
-  dense_weight: 0.6
-  sparse_weight: 0.4
+  dense_weight: 0.65
+  sparse_weight: 0.35
   rrf_k: 60
 
 reranker:
   enabled: true
+  provider: flashrank
+  model: ms-marco-MiniLM-L-12-v2
   top_n: 5
