@@ -23,6 +23,7 @@ data/chunks/*
 !data/chunks/.gitkeep
 data/vector_store/*
 !data/vector_store/.gitkeep
+data/eval_reports/*
 
 # OS
 .DS_Store
