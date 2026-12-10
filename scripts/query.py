@@ -1,11 +1,12 @@
 """CLI entrypoint for querying the RAG pipeline."""
 
 import argparse
+import time
 from rag_pipeline.generation.generator import AnswerGenerator
 from rag_pipeline.retrieval.hybrid import HybridRetriever
 from rag_pipeline.retrieval.query_transform import detect_domain
 from rag_pipeline.utils.config import load_config
-from rag_pipeline.utils.logging import get_logger
+from rag_pipeline.utils.logging import get_logger, log_query_telemetry
 
 logger = get_logger(__name__)
 
@@ -39,8 +40,19 @@ def main() -> None:
     retriever = HybridRetriever.from_config(retrieval_cfg, models_cfg)
     generator = AnswerGenerator.from_config(models_cfg)
 
+    start = time.perf_counter()
     contexts = retriever.retrieve(args.question, domain=args.domain)
     result = generator.generate(args.question, contexts)
+    latency_ms = (time.perf_counter() - start) * 1000.0
+
+    log_query_telemetry(
+        query=args.question,
+        routed_domain=routed_domain,
+        latency_ms=latency_ms,
+        contexts=result.contexts,
+        answer=result.answer,
+        model=result.metadata.get("model", ""),
+    )
 
     print("\n=== Answer ===")
     print(result.answer)

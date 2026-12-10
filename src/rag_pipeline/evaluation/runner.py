@@ -134,6 +134,7 @@ class EvaluationRunner:
         sample_size: int | None = None,
         k: int = 5,
         use_llm_judge: bool = False,
+        judge_model: str = "gemini-3.5-flash-lite",
     ) -> dict[str, Any]:
         """Run chunk evaluation and, if a retriever is provided, retrieval/output eval."""
         report: dict[str, Any] = {
@@ -188,6 +189,7 @@ class EvaluationRunner:
                     generated,
                     item.supporting_texts,
                     use_llm_judge=use_llm_judge,
+                    judge_model=judge_model,
                 )
                 record.update(gen_metrics)
                 sample_entry["answer"] = generated.answer

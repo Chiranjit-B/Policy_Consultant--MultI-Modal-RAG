@@ -72,11 +72,13 @@ def main() -> None:
     retriever = None
     generator = None
     k = 5
+    judge_model = "gemini-3.5-flash-lite"
 
     if not args.chunks_only:
         retrieval_cfg = load_config(args.retrieval_config)
         models_cfg = load_config(args.models_config)
         k = int(retrieval_cfg.get("reranker", {}).get("top_n", 5))
+        judge_model = str(models_cfg.get("llm", {}).get("model", judge_model))
         retriever = HybridRetriever.from_config(
             retrieval_cfg, models_cfg, chunks_dir=args.chunks_dir
         )
@@ -90,6 +92,7 @@ def main() -> None:
         sample_size=args.sample,
         k=k,
         use_llm_judge=args.judge,
+        judge_model=judge_model,
     )
     if args.sweep and retriever is not None:
         report["rrf_sweep"] = runner.run_rrf_sweep(

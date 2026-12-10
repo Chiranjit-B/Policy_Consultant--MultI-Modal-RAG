@@ -46,7 +46,7 @@ class QdrantIndexer:
     def __init__(
         self,
         collection_name: str = "rag_multi_corpus",
-        embedding_model: str = "text-embedding-3-small",
+        embedding_model: str = "gemini-embedding-001",
         dimensions: int = 1536,
         batch_size: int = 64,
     ) -> None:

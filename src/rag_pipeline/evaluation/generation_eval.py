@@ -1,11 +1,12 @@
-"""Generation evaluation: citation validity, supporting-fact coverage, and optional LLM judge."""
+"""Generation evaluation: citation validity, supporting-fact coverage, and optional Gemini judge."""
 
 import json
 import os
 import re
 from typing import Any
 from dotenv import load_dotenv
-from openai import OpenAI
+from google import genai
+from google.genai import types as genai_types
 from rag_pipeline.utils.schemas import GeneratedAnswer
 
 CITATION_PATTERN = re.compile(r"\[([^\[\]]*?chunk_\d+)\]")
@@ -32,7 +33,7 @@ def evaluate_answer(
     generated: GeneratedAnswer,
     supporting_facts: list[str],
     use_llm_judge: bool = False,
-    judge_model: str = "gpt-4o-mini",
+    judge_model: str = "gemini-3.5-flash-lite",
 ) -> dict[str, float]:
     """Evaluate answer grounding, citation validity, and fact coverage."""
     cited_ids = CITATION_PATTERN.findall(generated.answer)
@@ -63,15 +64,15 @@ def evaluate_answer(
 def _llm_judge(
     generated: GeneratedAnswer,
     supporting_facts: list[str],
-    model: str = "gpt-4o-mini",
+    model: str = "gemini-3.5-flash-lite",
 ) -> dict[str, float]:
-    """Score faithfulness and correctness from 0.0 to 1.0 using an LLM judge."""
+    """Score faithfulness and correctness from 0.0 to 1.0 using a Gemini judge."""
     load_dotenv()
-    api_key = os.getenv("OPENAI_API_KEY")
+    api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        raise ValueError("OPENAI_API_KEY is required when use_llm_judge=True.")
+        raise ValueError("GEMINI_API_KEY is required when use_llm_judge=True.")
 
-    client = OpenAI(api_key=api_key)
+    client = genai.Client(api_key=api_key)
     context_blob = "\n\n".join(c.chunk.content for c in generated.contexts)
     facts_blob = "\n".join(f"- {f}" for f in supporting_facts)
     prompt = (
@@ -82,13 +83,15 @@ def _llm_judge(
         f"Reference Facts:\n{facts_blob}\n\n"
         f"Generated Answer:\n{generated.answer}"
     )
-    resp = client.chat.completions.create(
+    resp = client.models.generate_content(
         model=model,
-        temperature=0.0,
-        response_format={"type": "json_object"},
-        messages=[{"role": "user", "content": prompt}],
+        contents=prompt,
+        config=genai_types.GenerateContentConfig(
+            temperature=0.0,
+            response_mime_type="application/json",
+        ),
     )
-    raw = resp.choices[0].message.content or "{}"
+    raw = resp.text or "{}"
     parsed: dict[str, Any] = json.loads(raw)
     return {
         "judge_faithfulness": float(parsed.get("faithfulness", 0.0)),
