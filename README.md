@@ -1,4 +1,4 @@
-# Policy Consultant — Multi-Modal Enterprise RAG
+# Policy Consultant — Multi-Modal Enterprise RAG with integrated EVAL Harness
 
 A production-structured, multi-format **Retrieval-Augmented Generation (RAG)** system built over the **RAG-Multi-Corpus** enterprise dataset (`PDF`, `DOCX`, `PPTX`, `HTML`, `Markdown`). Designed for high retrieval precision, strict inline citations, and reproducible benchmarking across multiple industry domains.
 
