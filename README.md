@@ -2,6 +2,8 @@
 
 A production-structured, multi-format **Retrieval-Augmented Generation (RAG)** system built over the **RAG-Multi-Corpus** enterprise dataset (`PDF`, `DOCX`, `PPTX`, `HTML`, `Markdown`). Designed for high retrieval precision, strict inline citations, and reproducible benchmarking across multiple industry domains.
 
+It combines **structure-aware Markdown chunking**, **contextual metadata injection**, **domain-partitioned hybrid retrieval** (`Qdrant Cloud` + `BM25Okapi` via weighted RRF), **local ONNX cross-encoder reranking** (`FlashRank`), **low-latency Gemini 3.5 Flash-Lite generation** with bounded exponential-backoff retries, and **rotating JSONL query telemetry**.
+
 ---
 
 ## Architecture Overview
@@ -19,7 +21,8 @@ flowchart LR
     E --> G["Weighted RRF (0.65 Dense / 0.35 Sparse, k=60, top_k=20)"]
     F --> G
     G --> H["FlashRank ONNX Reranker (ms-marco-MiniLM-L-12-v2, top_n=5)"]
-    H --> I["OpenAI gpt-4o-mini (Cited Answer)"]
+    H --> I["Gemini 3.5 Flash-Lite (Cited Answer + Bounded Retries)"]
+    I --> J["Rotating Logs & JSONL Telemetry (logs/)"]
 ```
 
 ---
@@ -54,6 +57,13 @@ flowchart LR
 
 7. **Strict Grounding, Citation & Completeness Prompting**
    - System rules enforce inline `[doc_id::format::chunk_N]` citations for every factual claim and explicit inclusion of dates, numbers, names, and distinct facts from the retrieved context.
+
+8. **Gemini 3.5 Flash-Lite Generation with Bounded Retries (`generator.py`)**
+   - Uses `google-genai` (`gemini-3.5-flash-lite`) for ~4.25x lower latency (`0.97s` vs `4.11s`) and `1.0` faithfulness while keeping OpenAI `text-embedding-3-small` embeddings unchanged in Qdrant Cloud.
+   - Wraps generation in bounded exponential backoff + jitter (`max_retries: 3`, `base_delay: 1.0`, `max_delay: 16.0`) for `429` / `5xx` / timeouts while failing fast on `4xx` client errors.
+
+9. **Rotating File Logging & Structured JSONL Telemetry (`logging.py`)**
+   - Writes application logs to `logs/rag_pipeline.log` (5 MB max, 3 backups) and per-query telemetry to `logs/query_telemetry.jsonl` (5 MB max, 5 backups) capturing `timestamp`, `query`, `routed_domain`, `latency_ms`, `model`, retrieved `chunk_id`s + FlashRank scores, and `answer`.
 
 ---
 
@@ -136,8 +146,20 @@ Impact of enforcing exact `[doc_id::format::chunk_N]` citations, completeness ru
 | **Velvera Technologies** | 1.0 | 0.9 | 0.9262 | 0.9 | 1.0 | 0.8248 | 1.0 | 1.0 |
 | **ZX Bank** | 1.0 | 0.8667 | 0.9 | 0.95 | 1.0 | 0.8165 | 1.0 | 1.0 |
 
-### 4. Automated Test Suite
-- `pytest -v`: **21 passed** (`tests/test_loaders.py`, `tests/test_chunkers.py`, `tests/test_retrieval.py`, `tests/test_generation.py`, `tests/test_evaluation.py`).
+### 4. Generator Model Comparison (`python scripts/compare_models.py --sample 15 --judge`)
+Evaluated `gpt-4o-mini` vs. `gemini-3.5-flash-lite` over the **exact same retrieved & reranked chunks** across 15 stratified benchmark questions:
+
+| Metric | `gpt-4o-mini` | `gemini-3.5-flash-lite` |
+| :--- | :---: | :---: |
+| **Latency (`latency_ms`)** | `4,112.57 ms` | **`967.05 ms` (~4.25x faster)** |
+| **Faithfulness (`judge_faithfulness`)** | `0.9600` | **`1.0000`** |
+| **Correctness (`judge_correctness`)** | **`0.9133`** | `0.9067` |
+| **Has Citation (`has_citation`)** | `1.0000` | `1.0000` |
+| **Valid Citation Rate** | **`1.0000`** | `0.8676` *(comma-joined brackets `[id1, id2]`)* |
+| **Fact Token Recall** | **`0.7229`** | `0.6632` |
+
+### 5. Automated Test Suite
+- `pytest -v`: unit tests across `tests/test_loaders.py`, `tests/test_chunkers.py`, `tests/test_retrieval.py`, `tests/test_generation.py`, `tests/test_evaluation.py`, and `tests/test_logging.py`.
 
 ---
 
@@ -166,20 +188,22 @@ Policy_Consultant--MultI-Modal-RAG/
 │   ├── generation/
 │   │   ├── prompts.py            # Grounded system prompt with strict citation rules
 │   │   ├── context_builder.py    # Deduplicated context packer (12k char budget)
-│   │   └── generator.py          # OpenAI AnswerGenerator
+│   │   └── generator.py          # Gemini AnswerGenerator with bounded retries
 │   ├── evaluation/
 │   │   ├── chunk_eval.py         # Chunk size, enrichment, header, and duplicate metrics
 │   │   ├── retrieval_eval.py     # Recall@K, MRR, NDCG@K, supporting fact hit rate
-│   │   ├── generation_eval.py    # Citation validity, fact token recall, optional LLM judge
+│   │   ├── generation_eval.py    # Citation validity, fact token recall, optional Gemini judge
 │   │   └── runner.py             # EvaluationRunner & cached RRF weight/top_n sweep
-│   └── utils/                    # config.py, logging.py, schemas.py
+│   └── utils/                    # config.py, logging.py (rotating + JSONL telemetry), schemas.py
 ├── scripts/
 │   ├── ingest.py                 # Parse raw docs -> data/parsed/ & chunk -> data/chunks/
 │   ├── index.py                  # Embed chunks & upsert into Qdrant Cloud
-│   ├── query.py                  # Interactive/single-question CLI
-│   └── evaluate.py               # Run chunk, retrieval, generation, and RRF sweep evals
+│   ├── query.py                  # Interactive/single-question CLI with telemetry logging
+│   ├── evaluate.py               # Run chunk, retrieval, generation, and RRF sweep evals
+│   └── compare_models.py         # Head-to-head OpenAI vs. Gemini comparison over same chunks
 ├── api/                          # FastAPI app scaffolding (main.py, schemas.py)
-├── tests/                        # 21 unit tests
+├── logs/                         # Rotating app logs & query_telemetry.jsonl (gitignored)
+├── tests/                        # Unit tests (loaders, chunkers, retrieval, generation, eval, logging)
 ├── pyproject.toml
 ├── requirements.txt
 └── .env.example
@@ -199,6 +223,7 @@ pip install -r requirements.txt
 Copy `.env.example` to `.env` and fill in your credentials:
 ```env
 OPENAI_API_KEY=...
+GEMINI_API_KEY=...
 QDRANT_URL=https://<your-cluster>.cloud.qdrant.io
 QDRANT_API_KEY=...
 ```
@@ -249,6 +274,9 @@ python scripts/evaluate.py --sample 20 --eval-generation --judge
 
 # Sweep RRF (dense_weight, sparse_weight) and reranker top_n
 python scripts/evaluate.py --sample 20 --sweep
+
+# Compare OpenAI vs. Gemini over the exact same retrieved chunks
+python scripts/compare_models.py --sample 15 --judge
 ```
 
 ---
