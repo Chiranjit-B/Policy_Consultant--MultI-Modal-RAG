@@ -2,7 +2,7 @@
 
 A production-structured, multi-format **Retrieval-Augmented Generation (RAG)** system built over the **RAG-Multi-Corpus** enterprise dataset (`PDF`, `DOCX`, `PPTX`, `HTML`, `Markdown`). Designed for high retrieval precision, strict inline citations, and reproducible benchmarking across multiple industry domains.
 
-It combines **structure-aware Markdown chunking**, **contextual metadata injection**, **domain-partitioned hybrid retrieval** (`Qdrant Cloud` + `BM25Okapi` via weighted RRF), **local ONNX cross-encoder reranking** (`FlashRank`), **low-latency Gemini 3.5 Flash-Lite generation** with bounded exponential-backoff retries, and **rotating JSONL query telemetry**.
+It combines **structure-aware Markdown chunking**, **contextual metadata injection**, **domain-partitioned hybrid retrieval** (`Qdrant Cloud` + `BM25Okapi` via weighted RRF), **local ONNX cross-encoder reranking** (`FlashRank`), **low-latency Gemini 3.5 Flash-Lite generation** with bounded exponential-backoff retries, **rotating JSONL query telemetry**, and a **dedicated evaluation harness** with **LLM-as-a-Judge** scoring and cached RRF hyperparameter sweeps.
 
 ---
 
@@ -64,6 +64,11 @@ flowchart LR
 
 9. **Rotating File Logging & Structured JSONL Telemetry (`logging.py`)**
    - Writes application logs to `logs/rag_pipeline.log` (5 MB max, 3 backups) and per-query telemetry to `logs/query_telemetry.jsonl` (5 MB max, 5 backups) capturing `timestamp`, `query`, `routed_domain`, `latency_ms`, `model`, retrieved `chunk_id`s + FlashRank scores, and `answer`.
+
+10. **Dedicated Evaluation Harness & LLM-as-a-Judge (`evaluation/`)**
+    - **Chunk Quality (`chunk_eval.py`)**: Audits size distribution (`min`/`median`/`mean`/`p95`/`max`), tiny/oversized rates, contextual enrichment coverage, header coverage, and duplicate rate offline.
+    - **Retrieval & Output Eval (`retrieval_eval.py`, `generation_eval.py`)**: Measures `Recall@K`, `MRR`, `NDCG@K`, supporting-fact hit rate, citation validity, `fact_token_recall`, and optional **LLM-as-a-Judge** (`faithfulness` & `correctness`) broken down by query type and enterprise domain.
+    - **Stratified Sampling, Cached RRF Sweep & Model Comparison (`runner.py`, `compare_models.py`)**: Round-robin sampling across enterprises, zero-re-query RRF weight / `top_n` sweeps (`--sweep`), and head-to-head OpenAI vs. Gemini comparisons over identical retrieved chunks.
 
 ---
 
