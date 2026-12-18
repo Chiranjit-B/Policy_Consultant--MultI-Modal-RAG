@@ -91,6 +91,11 @@ def _format_sources_markdown(
 
 
 @_gpu_decorator
+def _zero_gpu_keepalive() -> str:
+    """Satisfy Hugging Face ZeroGPU startup check without wrapping CPU RAG calls."""
+    return "ok"
+
+
 def answer_question(
     message: str,
     history: list[dict[str, str]],
