@@ -1,34 +1,10 @@
-
-# Core configuration & schemas
+# Runtime dependencies for Hugging Face Gradio Space & query CLI
 pydantic>=2.6.0
 pyyaml>=6.0
 python-dotenv>=1.0.0
-
-# LangChain document loading & structure-based splitting
-langchain-core>=0.3.0
-langchain-community>=0.3.0
-langchain-text-splitters>=0.3.0
-langchain-pymupdf4llm>=0.3.0
-langchain-docling>=0.2.0
-python-docx>=1.1.0
-markdownify>=0.13.0
-beautifulsoup4>=4.12.0
-
-# Embeddings & Vector Store
 openai>=1.30.0
 google-genai>=1.0.0
 qdrant-client>=1.9.0
-
-# Hybrid Retrieval & Reranking
 flashrank>=0.2.0
 rank-bm25>=0.2.2
-
-# API serving (optional)
-fastapi>=0.110.0
-uvicorn>=0.27.0
-
-# Testing
-pytest>=8.0.0
-
-# Install local src/rag_pipeline package in editable mode
--e .
+gradio>=5.0.0
