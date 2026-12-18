@@ -1,7 +1,10 @@
 """FlashRank ONNX cross-encoder reranker."""
 
 from flashrank import Ranker, RerankRequest
+from rag_pipeline.utils.logging import get_logger
 from rag_pipeline.utils.schemas import RetrievedContext
+
+logger = get_logger(__name__)
 
 
 class Reranker:
@@ -22,7 +25,13 @@ class Reranker:
             {"id": i, "text": ctx.chunk.content} for i, ctx in enumerate(contexts)
         ]
         request = RerankRequest(query=query, passages=passages)
-        ranked = self._ranker.rerank(request)
+        try:
+            ranked = self._ranker.rerank(request)
+        except Exception as exc:
+            logger.warning(
+                "FlashRank rerank failed (%s); falling back to RRF order.", exc
+            )
+            return contexts[:top_n]
 
         reranked_contexts: list[RetrievedContext] = []
         for item in ranked[:top_n]:
