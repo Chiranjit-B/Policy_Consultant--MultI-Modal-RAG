@@ -76,11 +76,15 @@ class HybridRetriever:
         emb_cfg = models_cfg.get("embedding", {})
         vs_cfg = models_cfg.get("vector_store", {})
 
+        collection_name = vs_cfg.get("collection_name", "rag_multi_corpus")
         dense = DenseRetriever(
-            collection_name=vs_cfg.get("collection_name", "rag_multi_corpus"),
+            collection_name=collection_name,
             embedding_model=emb_cfg.get("model", "text-embedding-3-small"),
         )
-        sparse = SparseRetriever(chunks_dir=chunks_dir)
+        sparse = SparseRetriever(
+            chunks_dir=chunks_dir,
+            collection_name=collection_name,
+        )
         rerank_enabled = bool(rerank_cfg.get("enabled", True))
         reranker = (
             Reranker(model_name=rerank_cfg.get("model", "ms-marco-MiniLM-L-12-v2"))

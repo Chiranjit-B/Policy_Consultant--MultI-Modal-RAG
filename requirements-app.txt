@@ -1,0 +1,10 @@
+# Runtime-only dependencies for Hugging Face Spaces / Streamlit deployment
+pydantic>=2.6.0
+pyyaml>=6.0
+python-dotenv>=1.0.0
+openai>=1.30.0
+google-genai>=1.0.0
+qdrant-client>=1.9.0
+flashrank>=0.2.0
+rank-bm25>=0.2.2
+streamlit>=1.38.0

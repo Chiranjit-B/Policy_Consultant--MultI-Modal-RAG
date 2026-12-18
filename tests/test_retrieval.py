@@ -77,6 +77,32 @@ def test_sparse_retriever_bm25_and_domain_filter(tmp_path: Path) -> None:
     assert retriever.retrieve("limit", top_k=5, domain="Unknown Domain") == []
 
 
+@patch("rag_pipeline.retrieval.sparse.QdrantClient")
+def test_sparse_retriever_falls_back_to_qdrant_when_local_missing(
+    mock_qdrant_cls: MagicMock, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("QDRANT_URL", "https://example.qdrant.io")
+    monkeypatch.setenv("QDRANT_API_KEY", "test-key")
+
+    mock_point = MagicMock()
+    mock_point.id = "pt-1"
+    mock_point.payload = {
+        "chunk_id": "wire::pdf::chunk_0",
+        "doc_id": "wire",
+        "chunk_index": 0,
+        "content": "[Domain: ZX Bank] Daily NEFT limit is 10,00,000.",
+        "domain": "ZX Bank",
+    }
+    mock_client = MagicMock()
+    mock_client.scroll.return_value = ([mock_point], None)
+    mock_qdrant_cls.return_value = mock_client
+
+    retriever = SparseRetriever(chunks_dir=tmp_path / "nonexistent")
+    results = retriever.retrieve("NEFT limit", top_k=5, domain="ZX Bank")
+    assert len(results) == 1
+    assert results[0].chunk.chunk_id == "wire::pdf::chunk_0"
+
+
 def test_detect_domain_conservative_routing() -> None:
     assert detect_domain("What is ZX Bank's daily wire limit?") == "ZX Bank"
     assert detect_domain("How does CloudWay-24 handle backups?") == "CloudWay-24"
