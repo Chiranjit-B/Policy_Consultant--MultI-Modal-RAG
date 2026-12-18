@@ -1,3 +1,15 @@
+---
+title: Policy Consultant Rag
+emoji: ⚡
+colorFrom: gray
+colorTo: blue
+sdk: gradio
+sdk_version: 6.34.0
+python_version: '3.12'
+app_file: app.py
+pinned: false
+---
+
 # Policy Consultant — Multi-Modal Enterprise RAG with integrated EVAL Harness
 
 A production-structured, multi-format **Retrieval-Augmented Generation (RAG)** system built over the **RAG-Multi-Corpus** enterprise dataset (`PDF`, `DOCX`, `PPTX`, `HTML`, `Markdown`). Designed for high retrieval precision, strict inline citations, and reproducible benchmarking across multiple industry domains.
