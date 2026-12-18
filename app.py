@@ -3,6 +3,7 @@
 import re
 import sys
 import time
+import traceback
 from functools import lru_cache
 from pathlib import Path
 
@@ -106,61 +107,69 @@ def answer_question(
     if not query:
         return "", history, "Ask a question to view retrieved sources."
 
-    retriever, generator = load_pipeline()
+    try:
+        retriever, generator = load_pipeline()
 
-    if selected_domain == "Auto-Detect":
-        routed_domain = detect_domain(query)
-        domain_override = None
-    elif selected_domain == "All Domains (Global)":
-        routed_domain = None
-        domain_override = None
-    else:
-        routed_domain = selected_domain
-        domain_override = selected_domain
+        if selected_domain == "Auto-Detect":
+            routed_domain = detect_domain(query)
+            domain_override = None
+        elif selected_domain == "All Domains (Global)":
+            routed_domain = None
+            domain_override = None
+        else:
+            routed_domain = selected_domain
+            domain_override = selected_domain
 
-    start = time.perf_counter()
-    if selected_domain == "All Domains (Global)":
-        dense_res = retriever.dense_retriever.retrieve(
-            query, top_k=retriever.top_k, domain=None
+        start = time.perf_counter()
+        if selected_domain == "All Domains (Global)":
+            dense_res = retriever.dense_retriever.retrieve(
+                query, top_k=retriever.top_k, domain=None
+            )
+            sparse_res = retriever.sparse_retriever.retrieve(
+                query, top_k=retriever.top_k, domain=None
+            )
+            fused = reciprocal_rank_fusion(
+                [dense_res, sparse_res],
+                k=retriever.rrf_k,
+                top_k=retriever.top_k,
+                weights=[retriever.dense_weight, retriever.sparse_weight],
+            )
+            contexts = (
+                retriever.reranker.rerank(query, fused, top_n=retriever.rerank_top_n)
+                if retriever.rerank_enabled and retriever.reranker is not None
+                else fused
+            )
+        else:
+            contexts = retriever.retrieve(query, domain=domain_override)
+
+        result = generator.generate(query, contexts)
+        latency_ms = (time.perf_counter() - start) * 1000.0
+
+        log_query_telemetry(
+            query=query,
+            routed_domain=routed_domain,
+            latency_ms=latency_ms,
+            contexts=result.contexts,
+            answer=result.answer,
+            model=result.metadata.get("model", ""),
         )
-        sparse_res = retriever.sparse_retriever.retrieve(
-            query, top_k=retriever.top_k, domain=None
-        )
-        fused = reciprocal_rank_fusion(
-            [dense_res, sparse_res],
-            k=retriever.rrf_k,
-            top_k=retriever.top_k,
-            weights=[retriever.dense_weight, retriever.sparse_weight],
-        )
-        contexts = (
-            retriever.reranker.rerank(query, fused, top_n=retriever.rerank_top_n)
-            if retriever.rerank_enabled and retriever.reranker is not None
-            else fused
-        )
-    else:
-        contexts = retriever.retrieve(query, domain=domain_override)
 
-    result = generator.generate(query, contexts)
-    latency_ms = (time.perf_counter() - start) * 1000.0
-
-    log_query_telemetry(
-        query=query,
-        routed_domain=routed_domain,
-        latency_ms=latency_ms,
-        contexts=result.contexts,
-        answer=result.answer,
-        model=result.metadata.get("model", ""),
-    )
-
-    user_facing_answer = _strip_inline_citations(result.answer)
-    updated_history = list(history) + [
-        {"role": "user", "content": query},
-        {"role": "assistant", "content": user_facing_answer},
-    ]
-    sources_md = _format_sources_markdown(
-        result.contexts, routed_domain, latency_ms, raw_cited_answer=result.answer
-    )
-    return "", updated_history, sources_md
+        user_facing_answer = _strip_inline_citations(result.answer)
+        updated_history = list(history) + [
+            {"role": "user", "content": query},
+            {"role": "assistant", "content": user_facing_answer},
+        ]
+        sources_md = _format_sources_markdown(
+            result.contexts, routed_domain, latency_ms, raw_cited_answer=result.answer
+        )
+        return "", updated_history, sources_md
+    except Exception as exc:
+        err_tb = traceback.format_exc()
+        updated_history = list(history) + [
+            {"role": "user", "content": query},
+            {"role": "assistant", "content": f"Error: `{type(exc).__name__}: {exc}`"},
+        ]
+        return "", updated_history, f"### Error Details\n```text\n{err_tb}\n```"
 
 
 with gr.Blocks(title="Policy Consultant — Multi-Modal Enterprise RAG") as demo:
