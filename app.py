@@ -1,9 +1,19 @@
-"""Streamlit chatbot UI for Policy Consultant — Multi-Modal Enterprise RAG."""
+"""Gradio chatbot UI for Policy Consultant — Multi-Modal Enterprise RAG."""
 
+import re
+import sys
 import time
-import streamlit as st
+from functools import lru_cache
+from pathlib import Path
+
+# Ensure src/ is importable on Hugging Face Spaces even without editable install
+SRC_DIR = Path(__file__).resolve().parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+import gradio as gr
 from rag_pipeline.generation.generator import AnswerGenerator
-from rag_pipeline.retrieval.hybrid import HybridRetriever
+from rag_pipeline.retrieval.hybrid import HybridRetriever, reciprocal_rank_fusion
 from rag_pipeline.retrieval.query_transform import detect_domain
 from rag_pipeline.utils.config import load_config
 from rag_pipeline.utils.logging import log_query_telemetry
@@ -19,24 +29,18 @@ DOMAINS = [
 ]
 
 SAMPLE_QUESTIONS = [
-    "What is ZX Bank's daily wire transfer limit?",
-    "What is the maximum repayment tenure and loan amount for a house loan?",
-    "How do scholarships differ from grants at Cendara University?",
-    "What are the key features of the Aventro Edge Sedan?",
-    "Will using a non-certified high-wattage charger void my Velvera warranty?",
-    "What is the maximum repayment tenure for a house loan at CloudWay-24?",
+    ["What is ZX Bank's daily wire transfer limit?", "Auto-Detect"],
+    ["What is the maximum repayment tenure and loan amount for a house loan?", "Auto-Detect"],
+    ["How do scholarships differ from grants at Cendara University?", "Auto-Detect"],
+    ["What are the key features of the Aventro Edge Sedan?", "Auto-Detect"],
+    ["Will using a non-certified high-wattage charger void my Velvera warranty?", "Auto-Detect"],
+    ["What is the maximum repayment tenure for a house loan at CloudWay-24?", "Auto-Detect"],
 ]
 
-st.set_page_config(
-    page_title="Policy Consultant — Enterprise RAG",
-    page_icon="📘",
-    layout="wide",
-)
 
-
-@st.cache_resource(show_spinner="Loading Qdrant, BM25, FlashRank & Gemini...")
+@lru_cache(maxsize=1)
 def load_pipeline() -> tuple[HybridRetriever, AnswerGenerator]:
-    """Initialize and cache retriever and generator across sessions."""
+    """Initialize and cache retriever and generator once per Space instance."""
     retrieval_cfg = load_config("configs/retrieval.yaml")
     models_cfg = load_config("configs/models.yaml")
     retriever = HybridRetriever.from_config(retrieval_cfg, models_cfg)
@@ -44,138 +48,159 @@ def load_pipeline() -> tuple[HybridRetriever, AnswerGenerator]:
     return retriever, generator
 
 
-def _render_sources(contexts: list, routed_domain: str | None, latency_ms: float) -> None:
+def _strip_inline_citations(answer: str) -> str:
+    """Remove bracketed chunk IDs from user-facing chat text while keeping backend intact."""
+    cleaned = re.sub(r"\s*\[[^\[\]]*?chunk_\d+[^\[\]]*\]", "", answer)
+    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
+    return cleaned.strip()
+
+
+def _format_sources_markdown(
+    contexts: list,
+    routed_domain: str | None,
+    latency_ms: float,
+    raw_cited_answer: str = "",
+) -> str:
     domain_label = routed_domain or "GLOBAL (All 5 Enterprises)"
-    st.caption(f"Domain Filter: **{domain_label}** | Latency: **{latency_ms:.0f} ms**")
-    with st.expander(f"View Retrieved Sources & FlashRank Scores ({len(contexts)} chunks)"):
-        for idx, ctx in enumerate(contexts, start=1):
-            meta = ctx.chunk.metadata
-            st.markdown(
-                f"**{idx}. `{ctx.chunk.chunk_id}`** — "
-                f"Score: `{ctx.score:.4f}` | Domain: `{meta.get('domain', '')}` | "
-                f"Section: `{meta.get('section_path', 'N/A')}`"
-            )
-            st.text(ctx.chunk.content[:600] + ("..." if len(ctx.chunk.content) > 600 else ""))
-            if idx < len(contexts):
-                st.divider()
+    lines = [
+        f"**Domain Filter:** `{domain_label}` &nbsp;|&nbsp; **Latency:** `{latency_ms:.0f} ms`\n"
+    ]
+    if raw_cited_answer:
+        lines.append("**Grounded Answer (with inline chunk citations):**\n")
+        lines.append(f"{raw_cited_answer}\n\n---\n")
+    for idx, ctx in enumerate(contexts, start=1):
+        meta = ctx.chunk.metadata
+        snippet = ctx.chunk.content[:400].replace("\n", " ")
+        if len(ctx.chunk.content) > 400:
+            snippet += "..."
+        lines.append(
+            f"**{idx}. `{ctx.chunk.chunk_id}`** — "
+            f"Score: `{ctx.score:.4f}` | Domain: `{meta.get('domain', '')}` | "
+            f"Section: `{meta.get('section_path', 'N/A')}`\n\n> {snippet}\n"
+        )
+    return "\n".join(lines)
 
 
-def main() -> None:
-    st.title("📘 Policy Consultant — Multi-Modal Enterprise RAG")
-    st.caption(
-        "Hybrid Search (0.65 Dense Qdrant + 0.35 Sparse BM25) · "
-        "FlashRank ONNX Reranker · Gemini 3.5 Flash-Lite · Grounded Citations"
+def answer_question(
+    message: str,
+    history: list[dict[str, str]],
+    selected_domain: str,
+) -> tuple[str, list[dict[str, str]], str]:
+    """Handle a user message and return updated chat history + source details."""
+    query = (message or "").strip()
+    if not query:
+        return "", history, "Ask a question to view retrieved sources."
+
+    retriever, generator = load_pipeline()
+
+    if selected_domain == "Auto-Detect":
+        routed_domain = detect_domain(query)
+        domain_override = None
+    elif selected_domain == "All Domains (Global)":
+        routed_domain = None
+        domain_override = None
+    else:
+        routed_domain = selected_domain
+        domain_override = selected_domain
+
+    start = time.perf_counter()
+    if selected_domain == "All Domains (Global)":
+        dense_res = retriever.dense_retriever.retrieve(
+            query, top_k=retriever.top_k, domain=None
+        )
+        sparse_res = retriever.sparse_retriever.retrieve(
+            query, top_k=retriever.top_k, domain=None
+        )
+        fused = reciprocal_rank_fusion(
+            [dense_res, sparse_res],
+            k=retriever.rrf_k,
+            top_k=retriever.top_k,
+            weights=[retriever.dense_weight, retriever.sparse_weight],
+        )
+        contexts = (
+            retriever.reranker.rerank(query, fused, top_n=retriever.rerank_top_n)
+            if retriever.rerank_enabled and retriever.reranker is not None
+            else fused
+        )
+    else:
+        contexts = retriever.retrieve(query, domain=domain_override)
+
+    result = generator.generate(query, contexts)
+    latency_ms = (time.perf_counter() - start) * 1000.0
+
+    log_query_telemetry(
+        query=query,
+        routed_domain=routed_domain,
+        latency_ms=latency_ms,
+        contexts=result.contexts,
+        answer=result.answer,
+        model=result.metadata.get("model", ""),
     )
 
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
-    if "pending_question" not in st.session_state:
-        st.session_state.pending_question = None
+    user_facing_answer = _strip_inline_citations(result.answer)
+    updated_history = list(history) + [
+        {"role": "user", "content": query},
+        {"role": "assistant", "content": user_facing_answer},
+    ]
+    sources_md = _format_sources_markdown(
+        result.contexts, routed_domain, latency_ms, raw_cited_answer=result.answer
+    )
+    return "", updated_history, sources_md
 
-    with st.sidebar:
-        st.header("Settings")
-        selected_domain = st.selectbox("Domain Filter", DOMAINS, index=0)
 
-        st.subheader("Try Sample Questions")
-        for sample_q in SAMPLE_QUESTIONS:
-            if st.button(sample_q, use_container_width=True):
-                st.session_state.pending_question = sample_q
+with gr.Blocks(title="Policy Consultant — Multi-Modal Enterprise RAG") as demo:
+    gr.Markdown(
+        "# 📘 Policy Consultant — Multi-Modal Enterprise RAG\n"
+        "Hybrid Search (**0.65 Dense Qdrant + 0.35 Sparse BM25**) · "
+        "**FlashRank ONNX Reranker** · **Gemini 3.5 Flash-Lite** · Grounded Citations\n\n"
+        "*Corpus: 270 docs (`PDF`, `DOCX`, `PPTX`, `HTML`, `MD`) → 2,435 chunks across "
+        "Aventro Motors, Cendara University, CloudWay-24, Velvera Technologies, and ZX Bank.*"
+    )
 
-        st.divider()
-        if st.button("Clear Conversation", use_container_width=True):
-            st.session_state.messages = []
-            st.rerun()
-
-        st.markdown(
-            "**Corpus:** 270 docs (`PDF`, `DOCX`, `PPTX`, `HTML`, `MD`) → 2,435 chunks across 5 enterprises."
-        )
-
-    for msg in st.session_state.messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            if msg["role"] == "assistant" and msg.get("contexts"):
-                _render_sources(
-                    msg["contexts"],
-                    msg.get("routed_domain"),
-                    msg.get("latency_ms", 0.0),
+    with gr.Row():
+        with gr.Column(scale=3):
+            chatbot = gr.Chatbot(label="Chat", height=460)
+            with gr.Row():
+                msg_box = gr.Textbox(
+                    placeholder="Ask a policy, product, or compliance question...",
+                    show_label=False,
+                    scale=4,
                 )
+                send_btn = gr.Button("Send", variant="primary", scale=1)
+                clear_btn = gr.Button("Clear", scale=1)
 
-    prompt = st.chat_input("Ask a policy, product, or compliance question...")
-    if not prompt and st.session_state.pending_question:
-        prompt = st.session_state.pending_question
-        st.session_state.pending_question = None
-
-    if not prompt:
-        return
-
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    domain_override: str | None = None
-    if selected_domain == "Auto-Detect":
-        domain_override = None
-        routed_domain = detect_domain(prompt)
-    elif selected_domain == "All Domains (Global)":
-        domain_override = None
-        routed_domain = None
-    else:
-        domain_override = selected_domain
-        routed_domain = selected_domain
-
-    with st.chat_message("assistant"):
-        with st.spinner("Searching & generating grounded answer..."):
-            retriever, generator = load_pipeline()
-            start = time.perf_counter()
-            if selected_domain == "All Domains (Global)":
-                # Force global search by bypassing auto-detection
-                dense_res = retriever.dense_retriever.retrieve(
-                    prompt, top_k=retriever.top_k, domain=None
-                )
-                sparse_res = retriever.sparse_retriever.retrieve(
-                    prompt, top_k=retriever.top_k, domain=None
-                )
-                from rag_pipeline.retrieval.hybrid import reciprocal_rank_fusion
-
-                fused = reciprocal_rank_fusion(
-                    [dense_res, sparse_res],
-                    k=retriever.rrf_k,
-                    top_k=retriever.top_k,
-                    weights=[retriever.dense_weight, retriever.sparse_weight],
-                )
-                contexts = (
-                    retriever.reranker.rerank(prompt, fused, top_n=retriever.rerank_top_n)
-                    if retriever.rerank_enabled and retriever.reranker is not None
-                    else fused
-                )
-            else:
-                contexts = retriever.retrieve(prompt, domain=domain_override)
-
-            result = generator.generate(prompt, contexts)
-            latency_ms = (time.perf_counter() - start) * 1000.0
-
-            log_query_telemetry(
-                query=prompt,
-                routed_domain=routed_domain,
-                latency_ms=latency_ms,
-                contexts=result.contexts,
-                answer=result.answer,
-                model=result.metadata.get("model", ""),
+        with gr.Column(scale=1):
+            domain_dropdown = gr.Dropdown(
+                choices=DOMAINS,
+                value="Auto-Detect",
+                label="Domain Filter",
             )
+            with gr.Accordion("Citations & Retrieved Sources (Inspector)", open=False):
+                sources_panel = gr.Markdown(
+                    "Ask a question to inspect citations, retrieved chunks & FlashRank scores."
+                )
 
-        st.markdown(result.answer)
-        _render_sources(result.contexts, routed_domain, latency_ms)
+    gr.Examples(
+        examples=SAMPLE_QUESTIONS,
+        inputs=[msg_box, domain_dropdown],
+        label="Try Sample Questions",
+    )
 
-    st.session_state.messages.append(
-        {
-            "role": "assistant",
-            "content": result.answer,
-            "contexts": result.contexts,
-            "routed_domain": routed_domain,
-            "latency_ms": latency_ms,
-        }
+    send_btn.click(
+        fn=answer_question,
+        inputs=[msg_box, chatbot, domain_dropdown],
+        outputs=[msg_box, chatbot, sources_panel],
+    )
+    msg_box.submit(
+        fn=answer_question,
+        inputs=[msg_box, chatbot, domain_dropdown],
+        outputs=[msg_box, chatbot, sources_panel],
+    )
+    clear_btn.click(
+        fn=lambda: ("", [], "Ask a question to inspect retrieved chunks & FlashRank scores."),
+        outputs=[msg_box, chatbot, sources_panel],
     )
 
 
 if __name__ == "__main__":
-    main()
+    demo.launch()
