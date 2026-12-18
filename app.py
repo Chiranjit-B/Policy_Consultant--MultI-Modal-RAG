@@ -12,6 +12,15 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import gradio as gr
+
+try:
+    import spaces
+
+    _gpu_decorator = spaces.GPU
+except ImportError:
+
+    def _gpu_decorator(fn):  # type: ignore[no-untyped-def]
+        return fn
 from rag_pipeline.generation.generator import AnswerGenerator
 from rag_pipeline.retrieval.hybrid import HybridRetriever, reciprocal_rank_fusion
 from rag_pipeline.retrieval.query_transform import detect_domain
@@ -81,6 +90,7 @@ def _format_sources_markdown(
     return "\n".join(lines)
 
 
+@_gpu_decorator
 def answer_question(
     message: str,
     history: list[dict[str, str]],
